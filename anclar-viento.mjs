@@ -89,7 +89,7 @@ export function applyWindAnchor(hourly, bias, nowHour, cfg=ANCHOR_CFG){
 // ───────── red (SOLO en CI; reutiliza el patrón validado de validar-rachas.mjs) ─────────
 const agent=new https.Agent({keepAlive:true,maxSockets:1,minVersion:'TLSv1.2',maxVersion:'TLSv1.2'});
 function getRaw(url,accept,depth){depth=depth||0;return new Promise((res,rej)=>{const req=https.get(url,{agent,timeout:20000,headers:{'user-agent':'playasdealmeria.es anclar-viento/1.0','accept':accept||'*/*'}},r=>{const loc=r.headers.location;if(r.statusCode>=300&&r.statusCode<400&&loc&&depth<3){r.resume();res(getRaw(new URL(loc,url).toString(),accept,depth+1));return;}const ch=[];r.on('data',c=>ch.push(c));r.on('end',()=>res({ok:r.statusCode>=200&&r.statusCode<300,status:r.statusCode,buffer:Buffer.concat(ch)}));r.on('error',rej);});req.on('timeout',()=>req.destroy(new Error('timeout')));req.on('error',rej);});}
-async function getJSON(url){const r=await getRaw(url,'application/json');if(!r.ok)throw new Error('HTTP '+r.status);return JSON.parse(r.buffer.toString('utf8'));}
+async function getJSON(url){const r=await getRaw(url,'application/json');if(!r.ok)throw Object.assign(new Error('HTTP '+r.status),{status:r.status});return JSON.parse(r.buffer.toString('utf8'));}
 function madridHourISO(d){const p=new Intl.DateTimeFormat('sv-SE',{timeZone:ANCHOR_CFG.TZ,year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false}).format(d);return p.replace(' ','T').slice(0,13)+':00';}
 export function pickAemetLatest(rows){if(!Array.isArray(rows))return null;const w=rows.filter(r=>r&&r.vv!=null&&r.vmax!=null);if(!w.length)return null;w.sort((a,b)=>String(a.fint||'').localeCompare(String(b.fint||'')));const r=w[w.length-1];return {wind:Math.round(Number(r.vv)*3.6),gust:Math.round(Number(r.vmax)*3.6),fint:r.fint||null,dir:r.dv!=null?Math.round(r.dv):null};}
 
@@ -104,7 +104,7 @@ export async function fetchAnchorBias(nowDate){
     const omURL=`https://api.open-meteo.com/v1/forecast?latitude=${ANCHOR_CFG.LAT}&longitude=${ANCHOR_CFG.LNG}&hourly=wind_speed_10m,wind_gusts_10m&timezone=${encodeURIComponent(ANCHOR_CFG.TZ)}&forecast_days=1&wind_speed_unit=kmh`;
     const j=await getJSON(omURL); const H=j.hourly; const i=H&&Array.isArray(H.time)?H.time.indexOf(isoHour):-1;
     if(i>=0&&H.wind_speed_10m?.[i]!=null&&H.wind_gusts_10m?.[i]!=null) om={wind:Math.round(H.wind_speed_10m[i]),gust:Math.round(H.wind_gusts_10m[i])};
-  }catch(e){}
+  }catch(e){if(e.status===429)throw e;}
   try{
     const meta=await getJSON(`https://opendata.aemet.es/opendata/api/observacion/convencional/datos/estacion/${ANCHOR_CFG.STATION}?api_key=${key}`);
     if(meta&&meta.datos){ obs=pickAemetLatest(await getJSON(meta.datos)); }

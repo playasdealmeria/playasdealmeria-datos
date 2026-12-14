@@ -112,9 +112,15 @@ function summarizePart(dateStr,startHour,endHour,wh,mh){
 }
 
 let forecastRetriesRemaining=3;
+// Las fuentes opcionales pueden absorber errores. El límite afecta a todo este proceso.
+let limited437=false;
+function check437(){
+  if(limited437)throw new Error('Open-Meteo HTTP 429: recogida detenida, se conserva la entrega anterior');
+}
 async function getJSON(url){
   const forecast=new URL(url).hostname==='api.open-meteo.com';
   for(let attempt=0;attempt<(forecast?2:1);attempt++){
+    check437();
     let response;
     try{response=await fetch(url,{headers:{'user-agent':'playasdealmeria.es datos/1.0'}});}
     catch(error){
@@ -125,6 +131,8 @@ async function getJSON(url){
       await new Promise(resolve=>setTimeout(resolve,1000));
       continue;
     }
+    if(response.status===429)limited437=true;
+    check437();
     if(response.ok)return response.json();
     if(forecast&&attempt===0&&response.status>=500&&forecastRetriesRemaining>0){
       forecastRetriesRemaining--;
@@ -599,8 +607,9 @@ async function airAt(lat,lng){
 }
 
 async function mapLimit(arr,limit,fn){
-  let i=0;const workers=Array.from({length:Math.min(limit,arr.length)},async()=>{while(i<arr.length){const item=arr[i++];try{await fn(item);}catch(e){console.error('  ! fallo en',item&&item.nombre,e.message);}}});
+  let i=0;const workers=Array.from({length:Math.min(limit,arr.length)},async()=>{while(!limited437&&i<arr.length){const item=arr[i++];try{await fn(item);}catch(e){console.error('  ! fallo en',item&&item.nombre,e.message);}}});
   await Promise.all(workers);
+  check437();
 }
 
 
@@ -1199,10 +1208,15 @@ async function main(){
   console.log('Generando datos para',catalog.length,'playas…');
 
   const prevBeaches=await readPrevBeaches(); // datos v91.14-B: para arrastrar el último agua conocido
-  if(__ANCHOR_ON){ try{ __ANCHOR_BIAS=await fetchAnchorBias(); if(__ANCHOR_BIAS) console.log('· ancla viento: obs '+__ANCHOR_BIAS.obs.wind+'/'+__ANCHOR_BIAS.obs.gust+' vs OM '+__ANCHOR_BIAS.om.wind+'/'+__ANCHOR_BIAS.om.gust+' -> nudge +'+__ANCHOR_BIAS.biasWind+'/'+__ANCHOR_BIAS.biasGust+' km/h (hoy, proximas '+ANCHOR_CFG.HOURS+'h)'); else console.log('· ancla viento: sin observacion, feed sin cambios'); }catch(e){ console.warn('· ancla viento no critica: '+e.message); } }
+  if(__ANCHOR_ON){ try{ __ANCHOR_BIAS=await fetchAnchorBias(); if(__ANCHOR_BIAS) console.log('· ancla viento: obs '+__ANCHOR_BIAS.obs.wind+'/'+__ANCHOR_BIAS.obs.gust+' vs OM '+__ANCHOR_BIAS.om.wind+'/'+__ANCHOR_BIAS.om.gust+' -> nudge +'+__ANCHOR_BIAS.biasWind+'/'+__ANCHOR_BIAS.biasGust+' km/h (hoy, proximas '+ANCHOR_CFG.HOURS+'h)'); else console.log('· ancla viento: sin observacion, feed sin cambios'); }catch(e){ if(e.status===429){limited437=true;check437();} console.warn('· ancla viento no critica: '+e.message); } }
   const beaches={},air={};
   await mapLimit(catalog,CONCURRENCY,async b=>{
-    const [sc,aq]=await Promise.all([scenariosAt(b.lat,b.lng),airAt(b.lat,b.lng)]);
+    // No dejar una lectura de aire pendiente al fallar la previsión.
+    const pair=await Promise.allSettled([scenariosAt(b.lat,b.lng),airAt(b.lat,b.lng)]);
+    check437();
+    const failed=pair.find(x=>x.status==='rejected');
+    if(failed)throw failed.reason;
+    const [sc,aq]=pair.map(x=>x.value);
     {const _id=String(b.id);beaches[b.id]=mergeOfficialFlag(sc,__OFI__[_id],__MUNI_OFI__.map(src=>src[_id]),b);} // v91.386: identidad y vigencia antes de prioridad municipal.
     { const __bo=beaches[b.id];if(__bo&&b.forecastReference)__bo.forecastReference={...b.forecastReference}; // v91.382: el valor anterior nunca se presenta como modelo recién actualizado
       if(__bo&&Array.isArray(__bo.days)&&__bo.days.some(x=>x&&x.agua==null)){

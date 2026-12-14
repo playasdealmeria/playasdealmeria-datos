@@ -13,7 +13,7 @@ permissions:
 
 concurrency:
   group: actualizar-datos-meteorologicos
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name != 'schedule' }}
 
 jobs:
   update-data:
@@ -50,7 +50,13 @@ jobs:
           git checkout main
           git reset --hard origin/main
 
+      - name: Comprobar entrega del turno de respaldo
+        id: respaldo
+        if: github.event_name == 'schedule'
+        run: node respaldo-v438.mjs
+
       - name: Validar secret AEMET
+        if: steps.respaldo.outputs.cubierto != 'si'
         run: |
           if [ -z "$AEMET_API_KEY" ]; then
             echo "::error::Falta el secret AEMET_API_KEY en este repositorio"
@@ -59,6 +65,7 @@ jobs:
           echo "AEMET_API_KEY configurada"
 
       - name: Comprobar sintaxis y pruebas
+        if: steps.respaldo.outputs.cubierto != 'si'
         run: |
           node --check build-data.mjs
           node --check validar-rachas.mjs
@@ -67,13 +74,16 @@ jobs:
           node --test
 
       - name: Generar datos meteorológicos
+        if: steps.respaldo.outputs.cubierto != 'si'
         run: node build-data.mjs
 
       - name: Auditar persistencia de banderas (no critico)
+        if: steps.respaldo.outputs.cubierto != 'si'
         continue-on-error: true
         run: node auditar-banderas.mjs
 
       - name: Validar JSON generado
+        if: steps.respaldo.outputs.cubierto != 'si'
         run: |
           test -f datos_playas.json
           node - <<'NODE'
@@ -97,10 +107,12 @@ jobs:
           NODE
 
       - name: Registrar previsiones y observaciones de viento (no crítico)
+        if: steps.respaldo.outputs.cubierto != 'si'
         continue-on-error: true
         run: node validar-rachas.mjs
 
       - name: Commit y push si hay cambios
+        if: steps.respaldo.outputs.cubierto != 'si'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
@@ -140,7 +152,7 @@ jobs:
           fi
 
       - name: Ping a healthchecks.io (opcional)
-        if: ${{ always() }}
+        if: always() && (steps.respaldo.outputs.cubierto != 'si' || failure() || cancelled())
         env:
           HEALTHCHECK_URL: ${{ secrets.HEALTHCHECK_URL }}
           JOB_STATUS: ${{ job.status }}
