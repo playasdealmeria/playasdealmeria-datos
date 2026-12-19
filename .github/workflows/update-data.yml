@@ -31,6 +31,7 @@ jobs:
       # No afecta a datos_playas.json ni al baremo.
       WIND_VALIDATION_CADENCE_HOURS: "3"
       WIND_VALIDATION_LEADS: "1,6,12,24"
+      PDA_DIAG_445_UTC: ${{ vars.PDA_DIAG_445_UTC }}
 
     steps:
       - name: Descargar repositorio

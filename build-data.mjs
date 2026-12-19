@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import {meter445} from './diagnostico-v445.mjs';
 /* v91.378: partes 07-14 y 14-22; dia completo 07-22 */
 /**
  * build-data.mjs — Genera datos_playas.json para playasdealmeria.es
@@ -118,11 +119,12 @@ function check437(){
   if(limited437)throw new Error('Open-Meteo HTTP 429: recogida detenida, se conserva la entrega anterior');
 }
 async function getJSON(url){
+  const operation445=meter445.operation();
   const forecast=new URL(url).hostname==='api.open-meteo.com';
   for(let attempt=0;attempt<(forecast?2:1);attempt++){
     check437();
     let response;
-    try{response=await fetch(url,{headers:{'user-agent':'playasdealmeria.es datos/1.0'}});}
+    try{response=await meter445.fetch(fetch,url,{headers:{'user-agent':'playasdealmeria.es datos/1.0'}},attempt+1,'general',operation445);}
     catch(error){
       const code=String(error.cause?.code||error.name||'network').replace(/[^a-zA-Z0-9_-]/g,'').slice(0,48);
       if(!forecast||attempt>0||!['ECONNRESET','ETIMEDOUT','UND_ERR_CONNECT_TIMEOUT','UND_ERR_SOCKET'].includes(code)||forecastRetriesRemaining<=0)throw new Error('Fallo de red '+new URL(url).hostname+' '+code);

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import {meter445} from './diagnostico-v445.mjs';
 /*
  * Registro científico prospectivo de viento (esquema v2).
  *
@@ -95,7 +96,7 @@ export function normalizeUtc(value){
 
 function getRaw(url, { agent, accept='application/json', depth=0 }={}){
   return new Promise((resolve,reject)=>{
-    const req = https.get(url, {
+    const req = meter445.get(https,'gust',url, {
       agent,
       timeout:20000,
       headers:{

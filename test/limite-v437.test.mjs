@@ -10,7 +10,7 @@ function part(s,start,end){
   return s.slice(a,b);
 }
 function harness(fetch,extra={}){
-  const ctx=vm.createContext({fetch,URL,console:{error(){},warn(){},log(){}},sanitizeURLForLog:()=>'',setTimeout, ...extra});
+  const ctx=vm.createContext({fetch,URL,meter445:{operation:()=>1,fetch:(fn,url,options)=>fn(url,options)},console:{error(){},warn(){},log(){}},sanitizeURLForLog:()=>'',setTimeout, ...extra});
   vm.runInContext(part(src,'let forecastRetriesRemaining','// ===== v91.9')+
     part(src,'async function mapLimit','function validNum')+
     'async function pair(b){'+part(src,'    const pair=await','    {const _id=String(b.id)')+'return [sc,aq]}',ctx);
