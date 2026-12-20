@@ -600,6 +600,20 @@ async function scenariosAt(lat,lng){
   return {days:out,hourly,water,windSource};
 }
 
+// v91.446: solo el patrón conjunto de los cinco indicadores en todo el catálogo.
+// Mantener las claves evita que la ficha vuelva a consultar el aire por su cuenta.
+function guardAir446(catalog,air){
+  const ids=new Set(catalog.map(b=>String(b.id)));
+  if(ids.size!==58||catalog.length!==ids.size||Object.keys(air).length!==ids.size)return false;
+  const fields=['eaqi','pm25','pm10','ozone','no2'];
+  for(const id of ids){
+    const row=air[id];
+    if(!Object.hasOwn(air,id)||!row||row.error||!fields.every(k=>row[k]===0))return false;
+  }
+  for(const id of ids)air[id]={error:true};
+  return true;
+}
+
 async function airAt(lat,lng){
   try{
     const data=await getJSON(`https://air-quality-api.open-meteo.com/v1/air-quality?latitude=${lat}&longitude=${lng}&current=european_aqi,pm10,pm2_5,ozone,nitrogen_dioxide&timezone=auto`);
@@ -1244,6 +1258,7 @@ async function main(){
   const aemet_alerts=await fetchAemetAlerts(previousAemet).catch(e=>sanitizeAemetRecord({source:'AEMET Meteoalerta',fetched_at:new Date().toISOString(),ok:false,items:[],errors:[sanitizeErrorMessage(e.message)]}));
 
   for(const [records,meta] of [[__OFI__,__OFI_META__],[__EJIDO__,__EJIDO_RES__.meta],[__ROQUETAS__,__ROQUETAS_RES__.meta],[__VERA__,__VERA_RES__.meta]])Object.assign(meta,flagMetrics(records));
+  if(guardAir446(catalog,air))console.warn('446: calidad del aire no disponible, cinco indicadores a cero en todo el catálogo');
   const out={
     generated_at:new Date().toISOString(),
     source:'Open-Meteo (forecast + marine + air-quality) + AEMET Meteoalerta',
