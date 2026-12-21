@@ -126,6 +126,7 @@ function getRaw(url, { agent, accept='application/json', depth=0 }={}){
 
 async function getJSON(url, options){
   const r = await getRaw(url, options);
+  if(r.status===429)throw new Error('HTTP 429');
   if(!r.ok){
     const safe = String(url).replace(/api_key=[^&]+/i,'api_key=***');
     throw new Error('HTTP '+r.status+' '+safe);

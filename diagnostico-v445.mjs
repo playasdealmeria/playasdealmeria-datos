@@ -55,5 +55,6 @@ const active=process.env.GITHUB_ACTIONS==='true'&&process.env.GITHUB_REF==='refs
  process.env.GITHUB_REPOSITORY==='playasdealmeria/playasdealmeria-datos'&&
  ['build-data.mjs','validar-rachas.mjs'].includes(basename(process.argv[1]||''))&&
  !process.env.NODE_TEST_CONTEXT&&process.env.PDA_DIAG_445_UTC;
-export const meter445=diagnostic445({start:active||'',write:line=>writeSync(1,line)});
+import {protect447} from './limite-v447.mjs';
+export const meter445=protect447(diagnostic445({start:active||'',write:line=>writeSync(1,line)}),routes);
 if(active)process.once('exit',()=>meter445.close());
