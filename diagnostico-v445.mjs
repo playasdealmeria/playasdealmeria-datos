@@ -51,10 +51,18 @@ export function diagnostic445({start,now=Date.now,write,run=randomUUID()}){
   close(){if(valid&&(count||now()>=from&&now()<until))emit(['close',count,broken])}
  };
 }
-const active=process.env.GITHUB_ACTIONS==='true'&&process.env.GITHUB_REF==='refs/heads/main'&&
+const eligible=process.env.GITHUB_ACTIONS==='true'&&process.env.GITHUB_REF==='refs/heads/main'&&
  process.env.GITHUB_REPOSITORY==='playasdealmeria/playasdealmeria-datos'&&
  ['build-data.mjs','validar-rachas.mjs'].includes(basename(process.argv[1]||''))&&
- !process.env.NODE_TEST_CONTEXT&&process.env.PDA_DIAG_445_UTC;
+ !process.env.NODE_TEST_CONTEXT;
+const active=eligible&&process.env.PDA_DIAG_445_UTC;
+const observe=eligible&&process.env.PDA_OBSERVE_448==='1'&&
+ /^\d{1,12}$/.test(process.env.GITHUB_RUN_ID||'')&&/^[1-9]\d*$/.test(process.env.GITHUB_RUN_ATTEMPT||'');
+const scope=basename(process.argv[1]||'')==='build-data.mjs'?'general':'gust';
+function receipt(line){
+ const out=observe?'OM276 '+process.env.GITHUB_RUN_ID+' '+process.env.GITHUB_RUN_ATTEMPT+' '+scope+' '+line.slice(6):line;
+ if(writeSync(1,out)!==Buffer.byteLength(out))throw Error('recibo incompleto');
+}
 import {protect447} from './limite-v447.mjs';
-export const meter445=protect447(diagnostic445({start:active||'',write:line=>writeSync(1,line)}),routes);
-if(active)process.once('exit',()=>meter445.close());
+export const meter445=protect447(diagnostic445({start:observe?new Date().toISOString():active||'',write:receipt}),routes);
+if(observe||active)process.once('exit',()=>meter445.close());
