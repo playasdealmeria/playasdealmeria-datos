@@ -56,8 +56,9 @@ test('archivo existente corrupto no se sobrescribe al recuperar',()=>{
 test('flujo registra la misma consulta y protege captura antes del reset de reintento',()=>{
  const code=fs.readFileSync(new URL('../validar-rachas.mjs',import.meta.url),'utf8'),y=fs.readFileSync(new URL('../.github/workflows/update-data.yml',import.meta.url),'utf8');
  assert.match(code,/saveCapture\(join\(DIR,ARCHIVE_DIR\)/);assert.match(code,/forecastRecords\(STATIONS,payload,receivedAt,NOMINAL_LEADS\)/);
- assert.ok(y.indexOf('copy archivo_previsiones_v1 "$ARCHIVE_BACKUP"')<y.indexOf('if ! git push'));
- assert.match(y,/git reset --hard origin\/main\s+node archivo-previsiones.mjs copy "\$ARCHIVE_BACKUP" archivo_previsiones_v1/);
+ const first=y.indexOf('copy archivo_previsiones_v1 "$ARCHIVE_BACKUP"');
+ assert.ok(first>=0 && first<y.indexOf('if ! git push'));
+ assert.match(y,/git reset --hard origin\/main\s+node "\$ARCHIVE_GUARD" ready [^\n]+\n\s+node archivo-previsiones.mjs copy "\$ARCHIVE_BACKUP" archivo_previsiones_v1/);
  assert.equal((y.match(/git add archivo_previsiones_v1/g)||[]).length,2);
 });
 test('fallo del archivo se hace visible sin perder la salida v2 ni repetir consulta',async()=>{

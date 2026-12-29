@@ -38,7 +38,7 @@ jobs:
       - name: Descargar repositorio
         uses: actions/checkout@v5
         with:
-          fetch-depth: 0
+          fetch-depth: 2
 
       - name: Configurar Node
         uses: actions/setup-node@v5
@@ -129,22 +129,34 @@ jobs:
             exit 0
           fi
 
+          # Comprobar que el primer intento no retira capturas ya registradas.
+          git diff --cached --quiet --no-renames --diff-filter=D -- archivo_previsiones_v1
+          ARCHIVE_LOCAL=$(git write-tree)
           git commit -m "Actualizar datos meteorológicos"
 
           # Copia verificada fuera del checkout antes de cualquier reset del reintento.
           ARCHIVE_BACKUP="$RUNNER_TEMP/previsiones-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          ARCHIVE_GUARD="$ARCHIVE_BACKUP-guard.mjs"
+          cp proteger-archivo-v451.mjs "$ARCHIVE_GUARD"
           node archivo-previsiones.mjs copy archivo_previsiones_v1 "$ARCHIVE_BACKUP"
+          node "$ARCHIVE_GUARD" backup "$ARCHIVE_LOCAL" "$ARCHIVE_BACKUP"
           if ! git push origin main; then
             echo "Push rechazado; sincronizando y regenerando datos..."
             git fetch origin main
+            ARCHIVE_TIP=$(git rev-parse 'origin/main^{tree}')
+            node "$ARCHIVE_GUARD" before "$ARCHIVE_LOCAL" "$ARCHIVE_BACKUP" "$ARCHIVE_TIP"
             git reset --hard origin/main
+            node "$ARCHIVE_GUARD" ready "$ARCHIVE_LOCAL" "$ARCHIVE_BACKUP" "$ARCHIVE_TIP"
             node archivo-previsiones.mjs copy "$ARCHIVE_BACKUP" archivo_previsiones_v1
+            node "$ARCHIVE_GUARD" restored "$ARCHIVE_LOCAL" "$ARCHIVE_BACKUP" "$ARCHIVE_TIP"
             node build-data.mjs
             node validar-rachas.mjs || true
             git add datos_playas.json
             git add viento_validacion_v2_*.jsonl 2>/dev/null || true
           if [ -d archivo_previsiones_v1 ]; then git add archivo_previsiones_v1; fi
           git add banderas_historico_*.jsonl 2>/dev/null || true
+            ARCHIVE_FINAL=$(git write-tree)
+            node "$ARCHIVE_GUARD" final "$ARCHIVE_LOCAL" "$ARCHIVE_BACKUP" "$ARCHIVE_TIP" "$ARCHIVE_FINAL"
             if git diff --cached --quiet; then
               echo "No hay cambios tras sincronizar"
               exit 0
@@ -163,10 +175,15 @@ jobs:
             echo "Sin HEALTHCHECK_URL configurada; paso omitido."
             exit 0
           fi
-          if [ "$JOB_STATUS" = "success" ]; then
-            curl -fsS -m 10 --retry 3 "$HEALTHCHECK_URL" >/dev/null || true
-            echo "Ping de éxito enviado."
+          target="$HEALTHCHECK_URL"
+          signal=success
+          if [ "$JOB_STATUS" != "success" ]; then
+            target="$HEALTHCHECK_URL/fail"
+            signal=failure
+          fi
+          set -o pipefail
+          if ack=$(curl -q -fsS -m 10 --retry 3 --max-filesize 64 -w '%{http_code}' "$target" 2>/dev/null | od -An -tx1 -v | tr -d '[:space:]') && [[ "$ack" =~ ^4f4b(0d0a|0a)?323030$ ]]; then
+            echo "Healthchecks confirmó la señal $signal."
           else
-            curl -fsS -m 10 --retry 3 "$HEALTHCHECK_URL/fail" >/dev/null || true
-            echo "Ping de fallo enviado."
+            echo "::warning::Healthchecks no confirmó la señal $signal. Revisar la entrega del aviso."
           fi
