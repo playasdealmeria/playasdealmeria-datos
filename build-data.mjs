@@ -666,9 +666,16 @@ function guardAir446(catalog,air){
 
 async function airAt(lat,lng){
   try{
-    const data=await getJSON(`https://air-quality-api.open-meteo.com/v1/air-quality?latitude=${lat}&longitude=${lng}&current=european_aqi,pm10,pm2_5,ozone,nitrogen_dioxide&timezone=auto`);
+    const data=await getJSON(`https://air-quality-api.open-meteo.com/v1/air-quality?latitude=${lat}&longitude=${lng}&current=european_aqi,pm10,pm2_5,ozone,nitrogen_dioxide&timezone=auto&timeformat=unixtime`);
     const c=data.current||{};
-    return {eaqi:c.european_aqi,pm25:c.pm2_5,pm10:c.pm10,ozone:c.ozone,no2:c.nitrogen_dioxide};
+    const reading=x=>Number.isFinite(x)&&x>=0?x:null;
+    const values={eaqi:reading(c.european_aqi),pm25:reading(c.pm2_5),pm10:reading(c.pm10),
+      ozone:reading(c.ozone),no2:reading(c.nitrogen_dioxide)};
+    if(!Object.values(values).some(Number.isFinite))return {error:true};
+    const valid=Number.isSafeInteger(c.time)&&c.time>0&&c.time<1e10?new Date(c.time*1000).toISOString():null;
+    return {...values,valid_at:valid,captured_at:new Date().toISOString(),kind:'model',
+      source:'CAMS via Open-Meteo',grid_lat:Number.isFinite(data.latitude)?data.latitude:null,
+      grid_lng:Number.isFinite(data.longitude)?data.longitude:null};
   }catch(e){return {error:true};}
 }
 
