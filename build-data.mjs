@@ -75,14 +75,32 @@ function normalizeMarineResponse(mar){
 }
 function dayLabel(iso,i){if(i===0)return 'Hoy';if(i===1)return 'Mañana';const d=new Date(iso);return ['Domingo','Lunes','Martes','Miércoles','Jueves','Viernes','Sábado'][d.getDay()];}
 /* v91.382: el agua es un modelo superficial con historia y vigencia */
-function marineTimeMs382(value){const m=String(value||'').match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/);return m?Date.UTC(+m[1],+m[2]-1,+m[3],+m[4],+m[5]):NaN;}
+function marineTimeMs382(value){
+  if(typeof value!=='string'||!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(value))return NaN;
+  const civil=Date.parse(value+':00Z');
+  if(!Number.isFinite(civil))return NaN;
+  const fmt=marineTimeMs382.format??=new Intl.DateTimeFormat('sv-SE',{
+    timeZone:'Europe/Madrid',year:'numeric',month:'2-digit',day:'2-digit',
+    hour:'2-digit',minute:'2-digit',hourCycle:'h23'
+  });
+  // Las dos posibilidades peninsulares actuales. Omitir el salto y la hora repetida.
+  const matches=[civil-36e5,civil-72e5].filter(ms=>{
+    const f=Object.fromEntries(fmt.formatToParts(ms).map(p=>[p.type,p.value]));
+    return f.year+'-'+f.month+'-'+f.day+'T'+f.hour+':'+f.minute===value;
+  });
+  return matches.length===1?matches[0]:NaN;
+}
+function marineCurrent455(mar){
+  const c=mar?.current;
+  return c&&Object.hasOwn(c,'sea_surface_temperature')?c.sea_surface_temperature:c?.sea_surface_temperature_marine_best_match;
+}
 function marineWaterTrend382(mar){
   const h=mar&&mar.hourly||{},times=Array.isArray(h.time)?h.time:[],values=Array.isArray(h.sea_surface_temperature)?h.sea_surface_temperature:[];
-  const raw=mar&&mar.current&&mar.current.sea_surface_temperature,time=mar&&mar.current&&mar.current.time;
-  const current=raw!=null?Number(raw):NaN,now=marineTimeMs382(time);
-  const out={kind:'model',source:'Météo-France SST via Open-Meteo Marine',status:Number.isFinite(current)?'current':'unavailable',current:Number.isFinite(current)?Math.round(current*10)/10:null,time:time||null,grid_lat:Number.isFinite(Number(mar&&mar.latitude))?Number(mar.latitude):null,grid_lng:Number.isFinite(Number(mar&&mar.longitude))?Number(mar.longitude):null,resolution_km:8,native_hours:6,update_hours:24,change_72h:null,change_7d:null};
+  const raw=marineCurrent455(mar),time=mar&&mar.current&&mar.current.time;
+  const now=marineTimeMs382(time),current=Number.isFinite(raw)&&Number.isFinite(now)?raw:NaN;
+  const out={kind:'model',source:'Météo-France SST via Open-Meteo Marine',status:Number.isFinite(current)?'current':'unavailable',current:Number.isFinite(current)?Math.round(current*10)/10:null,time:Number.isFinite(current)?time:null,grid_lat:Number.isFinite(mar?.latitude)?mar.latitude:null,grid_lng:Number.isFinite(mar?.longitude)?mar.longitude:null,resolution_km:8,native_hours:6,update_hours:24,change_72h:null,change_7d:null};
   if(!Number.isFinite(current)||!Number.isFinite(now))return out;
-  function previous(hours){const target=now-hours*36e5;let best=null,gap=Infinity;times.forEach((t,i)=>{const ms=marineTimeMs382(t),rawValue=values[i],v=rawValue!=null?Number(rawValue):NaN,d=Math.abs(ms-target);if(Number.isFinite(ms)&&Number.isFinite(v)&&d<gap){best=v;gap=d;}});return gap<=4*36e5?best:null;}
+  function previous(hours){const target=now-hours*36e5;let best=null,gap=Infinity;times.forEach((t,i)=>{const ms=marineTimeMs382(t),rawValue=values[i],v=Number.isFinite(rawValue)?rawValue:NaN,d=Math.abs(ms-target);if(Number.isFinite(ms)&&Number.isFinite(v)&&d<gap){best=v;gap=d;}});return gap<=4*36e5?best:null;}
   const p72=previous(72),p7=previous(168);
   if(p72!=null)out.change_72h=Math.round((current-p72)*10)/10;
   if(p7!=null)out.change_7d=Math.round((current-p7)*10)/10;
@@ -92,6 +110,24 @@ function marineWaterTrend382(mar){
 }
 function marineDailyAt382(block,date,name){if(!block||!Array.isArray(block.time))return null;const i=block.time.indexOf(date);return i>=0&&Array.isArray(block[name])?block[name][i]:null;}
 
+// La racha con marca h+1 cubre el intervalo h a h+1.
+// Las franjas 07–14 y 14–22 quedan fuera de la hora del cambio de reloj.
+function gustPart453(date,start,end,h){
+  const slot=new Map(),values=[];
+  for(const [i,t] of h.time.entries())if(typeof t==='string'&&t.startsWith(date+'T')){
+    slot.set(t,slot.has(t)?null:i);
+  }
+  const key=k=>date+'T'+String(k).padStart(2,'0')+':00';
+  for(let k=start;k<end;k++){
+    const i=slot.get(key(k)),j=slot.get(key(k+1));
+    if(i==null||j!==i+1)continue;
+    const g=validGust403(h.wind_gusts_10m?.[j]);
+    if(g!=null)values.push(g);
+  }
+  const gustObservedMax=values.length?Math.max(...values):null;
+  return {gustK:values.length===end-start?gustObservedMax:null,
+    gustObservedMax,gustHours:values.length,gustExpected:end-start};
+}
 function summarizePart(dateStr,startHour,endHour,wh,mh){
   if(!wh||!Array.isArray(wh.time))return null;
   const marineByTime={};
@@ -103,13 +139,13 @@ function summarizePart(dateStr,startHour,endHour,wh,mh){
   const code=mode(idxs.map(i=>wh.weather_code?.[i]));
   const e=codeEstado(code);
   const spd=avg(idxs.map(i=>wh.wind_speed_10m?.[i]));
-  const gust=maxv(idxs.map(i=>wh.wind_gusts_10m?.[i]));
+  const gust=gustPart453(dateStr,startHour,endHour,wh);
   const dir=meanDir(idxs.map(i=>wh.wind_direction_10m?.[i]));
   const waveH=avg(times.map(t=>marineByTime[t]?.waveH));
   const waveDir=meanDir(times.map(t=>marineByTime[t]?.waveDir));
   const wavePeriod=avg(times.map(t=>marineByTime[t]?.wavePeriod)),waveModels=aggregateWaveModels(times.map(t=>marineByTime[t]));
   const temp=avg(idxs.map(i=>wh.temperature_2m?.[i]));
-  return {ico:e.ico,estadoTxt:e.estadoTxt,temp:temp!=null?Math.round(temp):null,windK:spd!=null?Math.round(spd):null,gustK:gust!=null?Math.round(gust):null,windDir:dir!=null?Math.round(dir):null,waveH:waveH!=null?Math.round(waveH*10)/10:null,waveDir:waveDir!=null?Math.round(waveDir):null,wavePeriod:wavePeriod!=null?Math.round(wavePeriod*10)/10:null,waveModels};
+  return {ico:e.ico,estadoTxt:e.estadoTxt,temp:temp!=null?Math.round(temp):null,windK:spd!=null?Math.round(spd):null,...gust,windDir:dir!=null?Math.round(dir):null,waveH:waveH!=null?Math.round(waveH*10)/10:null,waveDir:waveDir!=null?Math.round(waveDir):null,wavePeriod:wavePeriod!=null?Math.round(wavePeriod*10)/10:null,waveModels};
 }
 
 let forecastRetriesRemaining=3;
@@ -494,11 +530,12 @@ function windSource403(wx,lat,lng,capturedAt){const number=v=>typeof v==='number
 async function scenariosAt(lat,lng){
   const u=`https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lng}&current=temperature_2m,weather_code,wind_speed_10m,wind_direction_10m,wind_gusts_10m&hourly=temperature_2m,relative_humidity_2m,precipitation,precipitation_probability,weather_code,wind_speed_10m,wind_direction_10m,wind_gusts_10m&daily=weather_code,temperature_2m_max,temperature_2m_min,wind_speed_10m_max,wind_gusts_10m_max,wind_direction_10m_dominant,uv_index_max,sunrise,sunset&timezone=auto&forecast_days=${FORECAST_DAYS}&wind_speed_unit=kmh`;
   const wx=await getJSON(u),windSource=windSource403(wx,lat,lng,new Date().toISOString());
-  let sst=null,marD=null,marH=null,water=null; // v91.382: modelo actual, tendencia y vigencia separadas
+  let sst=null,marD=null,marH=null,water=null,marineCapture=null; // v91.382: modelo actual, tendencia y vigencia separadas
   try{
     const mar=normalizeMarineResponse(await getJSON(`https://marine-api.open-meteo.com/v1/marine?latitude=${lat}&longitude=${lng}&current=sea_surface_temperature&hourly=wave_height,wave_direction,wave_period,sea_surface_temperature&daily=wave_height_max,wave_direction_dominant&models=${MARINE_MODELS}&timezone=auto&past_days=7&forecast_days=${FORECAST_DAYS}&cell_selection=sea`));
     water=marineWaterTrend382(mar);
-    if(mar.current&&mar.current.sea_surface_temperature!=null)sst=Math.round(mar.current.sea_surface_temperature);
+    marineCapture=new Date().toISOString();
+    if(water.status==='current')sst=Math.round(marineCurrent455(mar));
     if(mar.daily)marD=mar.daily;
     if(mar.hourly)marH=mar.hourly;
   }catch(e){/* sin marine: main puede conservar el último valor, marcándolo como anterior */}
@@ -506,20 +543,33 @@ async function scenariosAt(lat,lng){
   const wh=date=>marineDailyAt382(marD,date,'wave_height_max');
   const wd=date=>marineDailyAt382(marD,date,'wave_direction_dominant');
   const waveModels=date=>{const i=marD&&Array.isArray(marD.time)?marD.time.indexOf(date):-1;return i>=0&&Array.isArray(marD.wave_models&&marD.wave_models[i])?marD.wave_models[i]:[];};
-  /* v91.283/v91.378: el agua de CADA dia, no la lectura de ahora repetida siete veces.
-     Se promedia 07:00-22:00, la misma jornada que usan las partes del dia
-     (summarizePart: mañana 07-14, tarde 14-22). La Marine API no tiene agregado diario
-     de temperatura del agua, solo por horas, asi que hay que promediar aqui.
-     Sin dato por horas se usa la lectura actual: el peor caso es lo de siempre. */
-  const __sstDay={};
-  if(marH&&Array.isArray(marH.time)&&Array.isArray(marH.sea_surface_temperature)){
-    const acc={};
-    marH.time.forEach((t,i)=>{ const v=marH.sea_surface_temperature[i]; if(v==null)return;
-      const hh=parseInt(String(t).slice(11,13),10); if(!(hh>=7&&hh<22))return;
-      const k=String(t).slice(0,10); (acc[k]=acc[k]||[]).push(Number(v)); });
-    Object.keys(acc).forEach(k=>{ __sstDay[k]=roundAvg(acc[k]); });
+  // Solo una media con las 15 marcas de 07 a 21 h o un valor actual de la propia fecha.
+  const __sstDay=new Map();
+  if(Array.isArray(marH?.time)&&Array.isArray(marH.sea_surface_temperature)){
+    marH.time.forEach((t,i)=>{
+      if(typeof t!=='string'||!/^\d{4}-\d{2}-\d{2}T\d{2}:00$/.test(t))return;
+      const hh=Number(t.slice(11,13));if(!(hh>=7&&hh<22))return;
+      const date=t.slice(0,10),v=marH.sea_surface_temperature[i];
+      if(!__sstDay.has(date))__sstDay.set(date,new Map());
+      const set=__sstDay.get(date);
+      set.set(hh,!set.has(hh)&&Number.isFinite(v)?v:null);
+    });
   }
-  const sstFor=(ds)=>{ const v=__sstDay[ds]; return v!=null?v:sst; };
+  function sstFor(i){
+    const missing={date:null,agua:null,aguaSource:'unavailable',aguaAt:null};
+    const dates=d.time,ds=dates?.[i];
+    if(!Array.isArray(dates)||typeof ds!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(ds)||
+       dates.indexOf(ds)!==dates.lastIndexOf(ds))return missing;
+    const start=Date.parse(dates[0]+'T00:00:00Z');
+    if(!Number.isFinite(start)||new Date(start).toISOString().slice(0,10)!==dates[0]||
+       new Date(start+i*864e5).toISOString().slice(0,10)!==ds)return missing;
+    const values=[...(__sstDay.get(ds)?.values()||[])];
+    if(values.length===15&&values.every(Number.isFinite))
+      return {date:ds,agua:roundAvg(values),aguaSource:'daily',aguaAt:marineCapture};
+    if(sst!=null&&water.time.slice(0,10)===ds)
+      return {date:ds,agua:sst,aguaSource:'current',aguaAt:new Date(marineTimeMs382(water.time)).toISOString()};
+    return {date:ds,agua:null,aguaSource:'unavailable',aguaAt:null};
+  }
   const __wavePeriodDay={};
   if(marH&&Array.isArray(marH.time)&&Array.isArray(marH.wave_period)){
     const acc={};marH.time.forEach((t,i)=>{const v=marH.wave_period[i],hh=parseInt(String(t).slice(11,13),10);if(v==null||!(hh>=7&&hh<22))return;const k=String(t).slice(0,10);(acc[k]=acc[k]||[]).push(Number(v));});
@@ -556,7 +606,7 @@ async function scenariosAt(lat,lng){
          Orden: agregado diario, lectura actual (solo el dia 0), serie horaria, null. */
       temp:(()=>{const _t=d.temperature_2m_max?.[i] ?? (i===0 ? cur.temperature_2m : null) ?? airMax(dateStr);return _t!=null?Math.round(_t):null;})(),
       min:(()=>{const _m=d.temperature_2m_min?.[i] ?? airMin(dateStr);return _m!=null?Math.round(_m):null;})(), // v91.283: igual que temp
-      agua:sstFor(dateStr), // v91.283: el agua de ESE dia
+      ...sstFor(i),
       waveH:wh(dateStr),
       waveDir:wd(dateStr),
       waveModels:waveModels(dateStr),
@@ -647,7 +697,9 @@ function aggregatePart(parts){
     estadoTxt,
     temp:roundAvg(src.map(x=>x.temp)),
     windK,
-    gustK:roundMax(src.map(x=>x.gustK)),
+    gustK:src.length===parts.length&&src.every(x=>Number.isFinite(x.gustK))?roundMax(src.map(x=>x.gustK)):null,
+    gustObservedMax:roundMax(src.map(x=>x.gustObservedMax)),
+    gustBeaches:src.filter(x=>Number.isFinite(x.gustK)).length,gustTotal:parts.length,
     windDir,
     waveH:avg(src.map(x=>x.waveH))!=null?Math.round(avg(src.map(x=>x.waveH))*10)/10:null,
     waveDir:meanDir(src.map(x=>x.waveDir)),
@@ -1217,6 +1269,37 @@ async function appendFlagHistory(beaches,catalog){
   }catch(e){ console.log('· Histórico de banderas: fallo no crítico ('+String(e&&e.message||e).slice(0,90)+')'); }
 }
 // ===== fin archivo histórico de banderas =====
+// La procedencia se conserva en cada fecha. Los partes sin fecha o sin sello
+// de la media original no se pueden reutilizar. Nunca renovar el sello al heredar.
+function carryWater455(row,prev,now=Date.now()){
+  if(!Number.isFinite(now)||!Array.isArray(row?.days)||!Array.isArray(prev?.days))return;
+  if(JSON.stringify(row.forecastReference??null)!==JSON.stringify(prev.forecastReference??null))return;
+  for(const key of ['requested_lat','requested_lng']){
+    const v=row.windSource?.[key];
+    if(!Number.isFinite(v)||v!==prev.windSource?.[key])return;
+  }
+  for(const key of ['grid_lat','grid_lng']){
+    const v=row.water?.[key];
+    if(v!=null&&v!==prev.water?.[key])return;
+  }
+  let carried=false;
+  for(const day of row.days){
+    if(!day||day.agua!=null||!Number.isFinite(marineTimeMs382(day.date+'T12:00')))continue;
+    const matches=prev.days.filter(x=>x?.date===day.date);
+    if(matches.length!==1)continue;
+    const old=matches[0];
+    if(!['daily','carried'].includes(old.aguaSource)||!Number.isFinite(old.agua))continue;
+    const ms=Date.parse(old.aguaAt);
+    if(!Number.isFinite(ms)||new Date(ms).toISOString()!==old.aguaAt||ms>now||ms<now-864e5)continue;
+    day.agua=old.agua;day.aguaSource='carried';day.aguaAt=old.aguaAt;carried=true;
+  }
+  if(carried&&row.water?.status!=='current'){
+    const pw=prev.water||{};
+    row.water={kind:'model',source:pw.source||'Météo-France SST via Open-Meteo Marine',
+      status:'carried',current:null,time:null,grid_lat:pw.grid_lat??null,grid_lng:pw.grid_lng??null,
+      resolution_km:8,native_hours:6,update_hours:24,change_72h:null,change_7d:null,rapid:false,recent:false};
+  }
+}
 async function readPrevBeaches(){ try{ const prev=JSON.parse(await readFile(new URL('./datos_playas.json',import.meta.url),'utf8')); return prev&&prev.beaches?prev.beaches:{}; }catch(e){ return {}; } } // datos v91.14-B
 async function main(){
   const catalog=JSON.parse(await readFile(new URL('./playas_catalogo.json',import.meta.url),'utf8'));
@@ -1234,13 +1317,8 @@ async function main(){
     if(failed)throw failed.reason;
     const [sc,aq]=pair.map(x=>x.value);
     {const _id=String(b.id);beaches[b.id]=mergeOfficialFlag(sc,__OFI__[_id],__MUNI_OFI__.map(src=>src[_id]),b);} // v91.386: identidad y vigencia antes de prioridad municipal.
-    { const __bo=beaches[b.id];if(__bo&&b.forecastReference)__bo.forecastReference={...b.forecastReference}; // v91.382: el valor anterior nunca se presenta como modelo recién actualizado
-      if(__bo&&Array.isArray(__bo.days)&&__bo.days.some(x=>x&&x.agua==null)){
-        const __candidate=prevBeaches[b.id]||{},__sameReference=!b.forecastReference||(JSON.stringify(__candidate.forecastReference)===JSON.stringify(b.forecastReference)),__prev=__sameReference?__candidate:{},__pd=Array.isArray(__prev.days)?__prev.days:null;
-        const __last=__pd?((__pd.find(x=>x&&x.agua!=null)||{}).agua):null;let __carried=false;
-        __bo.days.forEach((day,di)=>{ if(day&&day.agua==null){ const pa=(__pd&&__pd[di]&&__pd[di].agua!=null)?__pd[di].agua:__last; if(pa!=null){day.agua=pa;__carried=true;} } });
-        if(__carried){const pw=__prev.water||{};__bo.water={kind:'model',source:pw.source||'Météo-France SST via Open-Meteo Marine',status:'carried',current:__bo.days[0]&&__bo.days[0].agua!=null?__bo.days[0].agua:(pw.current??null),time:pw.time||null,grid_lat:pw.grid_lat??null,grid_lng:pw.grid_lng??null,resolution_km:8,native_hours:6,update_hours:24,change_72h:null,change_7d:null,rapid:false,recent:false};}
-      } }
+    if(b.forecastReference)beaches[b.id].forecastReference={...b.forecastReference};
+    carryWater455(beaches[b.id],prevBeaches[b.id]);
     air[b.id]=aq;
     process.stdout.write('.');
   });
