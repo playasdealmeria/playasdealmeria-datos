@@ -797,7 +797,7 @@ function sanitizeAemetRecord(record, opts={}){
   if(a.items.length!==original.length){a.ok=false;a.warnings=[...(Array.isArray(a.warnings)?a.warnings:[]),'Se descarta texto no verificable como aviso local de AEMET.'];}
   a.errors=(Array.isArray(a.errors)?a.errors:[]).map(sanitizeErrorMessage).slice(0,8);
   a.warnings=(Array.isArray(a.warnings)?a.warnings:[]).map(sanitizeErrorMessage).slice(0,12);
-  if(a.method!=='opendata_cap' || a.html_fallback_used || a.errors.length){
+  if(!['opendata_cap','atom_cap'].includes(a.method) || a.html_fallback_used || a.errors.length){
     a.ok=false;
   }else{
     a.ok=!!a.ok;
@@ -819,7 +819,7 @@ function shouldReuseAemet(a){
   // se reutiliza como mucho AEMET_FAIL_CACHE_MINUTES: cachear un fallo 3 h
   // retrasaba la recuperación y la verificación de arreglos (visto el 11 jul
   // con el TLS de AEMET: el run de las 21:35 ni intentó la llamada).
-  const maxMin=(a&&a.ok===true)?AEMET_CACHE_HOURS*60:AEMET_FAIL_CACHE_MINUTES;
+  const maxMin=(a&&a.ok===true&&a.method!=='atom_cap')?AEMET_CACHE_HOURS*60:AEMET_FAIL_CACHE_MINUTES;
   return age <= maxMin;
 }
 async function readPreviousAemet(){
@@ -1057,6 +1057,7 @@ function areaCode(area){
   for(const g of xmlBlocks(area,'geocode')){
     const vn=norm(xmlTag(g,'valueName'));
     const v=xmlTag(g,'value').trim();
+    if(/^61040[34]C$/.test(v)&&vn.includes('zona'))return v.slice(0,6);
     if(vn.includes('zona')||/^\d{6}$/.test(v))return v;
   }
   return '';
@@ -1184,6 +1185,73 @@ async function fetchAemetHTMLAlerts(){
   }
   return {items:dedupeAemet(items),okSources,errors,warnings,methods,fallbackUsed,tableRows};
 }
+// CAP provincial de AEMET. Solo la primera entrada anuncia el estado completo.
+const feed458='https://www.aemet.es/documentos_d/eltiempo/prediccion/avisos/rss/CAP_AFAP6104_ATOM.xml';
+async function read458(url,limit){
+  const r=await fetch(url,{redirect:'error',signal:AbortSignal.timeout(12000),headers:{'cache-control':'no-cache'}});
+  if(r.status!==200||!r.body||Number(r.headers.get('content-length'))>limit)throw Error('respuesta CAP inválida');
+  const chunks=[];let total=0;
+  for await(const part of r.body){
+    total+=part.length;
+    if(total>limit)throw Error('límite CAP');
+    chunks.push(part);
+  }
+  return Buffer.concat(chunks);
+}
+function link458(xml,now){
+  const entry=xmlBlocks(xml,'entry')[0]||'';
+  const url=entry.match(/<link\s+href="([^"]+)"/)?.[1]||'';
+  const stamp=url.match(/^https:\/\/www\.aemet\.es\/documentos_d\/eltiempo\/prediccion\/avisos\/cap\/Z_CAP_C_LEMM_(\d{14})_AFAP6104\.tar\.gz$/)?.[1];
+  const updated=Date.parse(xmlTag(xml,'updated'));
+  const last=xmlTag(entry,'summary').match(/a 23:59 (\d\d)-(\d\d)-(\d{4}) /);
+  const day=madridDateParts(now),end=madridDateParts(Date.UTC(day.y,day.m-1,day.d+2,12));
+  if(!stamp||!Number.isFinite(updated)||updated>now+300000||now-updated>72*3600000||
+    new Date(updated).toISOString().replace(/\D/g,'').slice(0,14)!==stamp||
+    !/Estado completo de avisos para Almería/i.test(xmlTag(entry,'title'))||
+    !last||+last[1]!==end.d||+last[2]!==end.m||+last[3]!==end.y||
+    !/<\/feed>\s*$/.test(xml))throw Error('estado provincial no verificable');
+  return {url,updated};
+}
+function package458(gz,url,now){
+  const b=gunzipSync(gz,{maxOutputLength:8*1024*1024});
+  const all=[],zones=new Set();let files=0,pos=0;
+  while(pos+512<=b.length&&b[pos]){
+    const h=b.subarray(pos,pos+512),size=parseInt(h.toString('ascii',124,136),8);
+    const sum=h.reduce((v,n,i)=>v+(i>=148&&i<156?32:n),0);
+    if(sum!==parseInt(h.toString('ascii',148,156),8)||!Number.isSafeInteger(size)||size<=0||pos+512+size>b.length||++files>512)throw Error('tar incompleto');
+    const xml=new TextDecoder('utf-8',{fatal:true}).decode(b.subarray(pos+512,pos+512+size));
+    pos+=512+Math.ceil(size/512)*512;
+    const alert=xmlBlocks(xml,'alert');
+    if(alert.length!==1||!/^https?:\/\/www\.aemet\.es\/?$/.test(xmlTag(xml,'sender'))||xmlTag(xml,'status')!=='Actual'||xmlTag(xml,'scope')!=='Public'||!['Alert','Update'].includes(xmlTag(xml,'msgType')))throw Error('CAP no operativo');
+    const info=xmlBlocks(xml,'info').find(x=>/^es/i.test(xmlTag(x,'language')));
+    if(!info)throw Error('CAP sin idioma');
+    const severity=xmlTag(info,'severity');
+    const start=Date.parse(xmlTag(info,'onset')||xmlTag(info,'effective')),end=Date.parse(xmlTag(info,'expires'));
+    const areas=xmlBlocks(info,'area').map(areaCode);
+    if(!areas.length||areas.some(a=>!a)||!Number.isFinite(start)||!(end>start)||!['Minor','Moderate','Severe','Extreme'].includes(severity))throw Error('CAP incompleto');
+    for(const area of areas)zones.add(area);
+    if(severity==='Minor'||end<=now)continue;
+    const codes=areas.filter(c=>AEMET_COASTAL_ZONE_CODES.has(c));
+    if(!codes.length)continue;
+    const parsed=parseAemetCAP(xml,url).items;
+    for(const code of codes){
+      const item=parsed.find(a=>a.zone===AEMET_ZONE_CODES[code].zone);
+      if(!item||!aemetRecordUsable756(item,{})||item.color!==({Moderate:'amarillo',Severe:'naranja',Extreme:'rojo'})[severity])throw Error('CAP local no interpretado');
+      all.push({...item,source_method:'atom_cap'});
+    }
+  }
+  if(![...AEMET_COASTAL_ZONE_CODES].every(c=>zones.has(c))||!files||pos+1024>b.length||b.subarray(pos).some(Boolean))throw Error('tar truncado');
+  return {files,items:dedupeAemet(all)};
+}
+async function atom458(){
+  const now=Date.now();
+  const {url,updated}=link458(new TextDecoder('utf-8',{fatal:true}).decode(await read458(feed458,1024*1024)),now);
+  const {files,items}=package458(await read458(url,2*1024*1024),url,now);
+  return {source:'AEMET Meteoalerta',method:'atom_cap',ok:true,items,fetched_at:new Date(now).toISOString(),
+    atom:{province:'6104',updated:new Date(updated).toISOString(),cap_messages:files},
+    checked_days:AEMET_DAYS.map(d=>d.label),checked_zones:Object.values(AEMET_ZONE_CODES).map(z=>z.zone),
+    html_fallback_used:false,errors:[],warnings:['Estado completo CAP provincial de AEMET vía Atom.']};
+}
 async function fetchAemetAlerts(previousAemet=null){
   const started=new Date().toISOString();
   const errors=[]; const warnings=[];
@@ -1213,17 +1281,22 @@ async function fetchAemetAlerts(previousAemet=null){
       };
     }catch(e){
       errors.push('OpenData: '+sanitizeErrorMessage(e.message+(e&&e.cause&&e.cause.message?' — causa: '+e.cause.message:''))); // datos v91.9: undici esconde el motivo real en e.cause
-      warnings.push('Se usa fallback HTML porque AEMET OpenData ha fallado.');
+      warnings.push('Fallo de AEMET OpenData.');
     }
   }else{
     warnings.push('AEMET_API_KEY no configurada; se usa fallback HTML.');
   }
+  try{
+    const atom=await atom458();
+    atom.warnings.push(...errors);
+    return atom;
+  }catch{errors.push('Atom: estado provincial no verificable');}
   const html=await fetchAemetHTMLAlerts();
   warnings.push(...html.warnings.map(sanitizeErrorMessage));
   if(html.okSources>0 && html.items.length===0 && html.tableRows===0){
     warnings.push('AEMET HTML leído pero sin avisos estructurados; no se considera una fuente fiable si OpenData falla.');
   }
-  const prevGood=prev && prev.method==='opendata_cap' && Array.isArray(prev.items) ? prev : null;
+  const prevGood=prev && ['opendata_cap','atom_cap'].includes(prev.method) && Array.isArray(prev.items) ? prev : null;
   const items=(html.items&&html.items.length)?html.items.slice(0,30):(prevGood?prevGood.items.slice(0,50):[]);
   const result={
     source:'AEMET Meteoalerta',
