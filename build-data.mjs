@@ -875,18 +875,19 @@ const aemetAgent = new https.Agent({
   minVersion: 'TLSv1.2',
   maxVersion: 'TLSv1.2',
 });
-function aemetGetRaw(url, accept, depth){
+function aemetGetRaw(url, accept, depth, retry=false){
   depth = depth || 0;
   return new Promise((resolve,reject)=>{
     const req=https.get(url,{
-      agent:aemetAgent,
-      timeout:AEMET_TIMEOUT_MS,
+      agent:retry?false:aemetAgent,
+      ...(retry?{minVersion:"TLSv1.2",maxVersion:"TLSv1.2",signal:retry}:{}),
+      timeout:retry?35000:AEMET_TIMEOUT_MS,
       headers:{'user-agent':'playasdealmeria.es datos/1.0','accept':accept||'*/*'}
     },res=>{
       const loc=res.headers.location;
       if(res.statusCode>=300&&res.statusCode<400&&loc&&depth<3){
         res.resume();
-        resolve(aemetGetRaw(new URL(loc,url).toString(),accept,depth+1));
+        resolve(aemetGetRaw(new URL(loc,url).toString(),accept,depth+1,retry));
         return;
       }
       const trozos=[];
@@ -902,31 +903,38 @@ function aemetGetRaw(url, accept, depth){
       });
       res.on('error',reject);
     });
-    req.on('timeout',()=>{req.destroy(new Error('timeout tras '+AEMET_TIMEOUT_MS+' ms'));});
+    req.on('timeout',()=>{req.destroy(new Error('timeout tras '+(retry?35000:AEMET_TIMEOUT_MS)+' ms'));});
     req.on('error',reject);
   });
 }
-async function getAemetJSON(url, tries = 3){
-  // v91.52: AEMET OpenData devuelve 429 de forma esporádica. Reintentamos con
-  // espera creciente antes de rendirnos y caer al caché de avisos.
-  // datos v91.9: la petición va por aemetGetRaw (node:https, TLS<=1.2); el fetch
-  // de undici moría en el handshake con Node 24 ("fetch failed").
-  const waits = [3000, 10000];
-  let last = 0;
-  for (let i = 0; i < tries; i++){
-    const r = await aemetGetRaw(url,'application/json');
-    if (r.ok) return JSON.parse(r.buffer.toString('utf8'));
-    last = r.status;
-    const retriable = r.status === 429 || r.status >= 500;
-    if (!retriable || i === tries - 1) break;
-    console.warn(`  ! AEMET HTTP ${r.status}; reintento ${i+1}/${tries-1} en ${waits[i]/1000}s`);
-    await new Promise(res => setTimeout(res, waits[i]));
+async function request457(url,accept,stage,budget,tries){
+  const waits=[3000,10000];
+  let retry=false;
+  for(let i=0;i<tries;i++){
+    let r;
+    try{r=await aemetGetRaw(url,accept,0,retry);}
+    catch(e){
+      const timeout=/^timeout tras |^ETIMEDOUT$/.test(e.message)||e.code==='ETIMEDOUT'||e.code==='ABORT_ERR';
+      const transient=timeout||['ECONNRESET','EAI_AGAIN','EPIPE','ECONNABORTED'].includes(e.code);
+      if(!transient||!budget.left||i+1>=tries)throw new Error(stage+': '+(timeout?'timeout':'error de transporte'));
+      budget.left--;
+      retry=AbortSignal.timeout(35000);
+      await new Promise(resolve=>setTimeout(resolve,2000));
+      continue;
+    }
+    if(r.ok)return r;
+    retry=false;
+    if((r.status!==429&&r.status<500)||i+1>=tries||stage==='CAP')throw new Error(stage+': HTTP '+r.status);
+    await new Promise(resolve=>setTimeout(resolve,waits[i]));
   }
-  throw new Error('HTTP '+last+' '+sanitizeURLForLog(url));
+  throw new Error(stage+': sin respuesta');
 }
-async function getBinary(url){
-  const r=await aemetGetRaw(url,'application/xml,text/xml,application/gzip,application/x-tar,*/*'); // datos v91.9: TLS<=1.2, como getAemetJSON
-  if(!r.ok)throw new Error('HTTP '+r.status+' '+sanitizeURLForLog(url));
+async function getAemetJSON(url,budget){
+  const r=await request457(url,'application/json','consulta',budget,3);
+  try{return JSON.parse(r.buffer.toString('utf8'));}catch{throw new Error('consulta: JSON inválido');}
+}
+async function getBinary(url,budget){
+  const r=await request457(url,'application/xml,text/xml,application/gzip,application/x-tar,*/*','CAP',budget,2);
   return {buffer:r.buffer,contentType:r.contentType,contentEncoding:r.contentEncoding};
 }
 function aemetDayFromURL(url){
@@ -1136,12 +1144,14 @@ async function fetchAemetOpenDataAlerts(){
   const started=new Date().toISOString();
   if(!key)throw new Error('AEMET_API_KEY no configurada');
   const all=[];const diagnostics={areas:[],cap_messages:0,warning_messages:0,minor_messages:0};
+  const budget={left:1};
   for(const area of AEMET_OPENDATA_AREAS){
     const apiUrl=`${AEMET_OPENDATA_ENDPOINT}/${encodeURIComponent(area)}?api_key=${encodeURIComponent(key)}`;
-    const env=await getAemetJSON(apiUrl);
+    const env=await getAemetJSON(apiUrl,budget);
     if(Number(env.estado||200)>=400||!env.datos)throw new Error(`AEMET OpenData sin datos para area ${area}: ${env.descripcion||env.estado||'respuesta inválida'}`);
-    const bin=await getBinary(env.datos);
+    const bin=await getBinary(env.datos,budget);
     const texts=decodeAemetPayload(bin.buffer,bin.contentType,bin.contentEncoding);
+    const initial=diagnostics.cap_messages;
     const areaDiag={area,files:texts.length,datos:env.datos};
     for(const txt of texts){
       const parsed=parseAemetCAP(txt,env.datos);
@@ -1150,6 +1160,7 @@ async function fetchAemetOpenDataAlerts(){
       diagnostics.warning_messages+=parsed.warningMessages;
       diagnostics.minor_messages+=parsed.minorMessages;
     }
+    if(diagnostics.cap_messages===initial)throw new Error('paquete sin mensajes CAP');
     diagnostics.areas.push(areaDiag);
   }
   return {started,items:dedupeAemet(all),diagnostics};
