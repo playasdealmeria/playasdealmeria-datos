@@ -1,6 +1,7 @@
 import {existsSync,writeFileSync,writeSync} from 'node:fs';
 import {join} from 'node:path';
 import {Readable} from 'node:stream';
+import {deadline,saveDeadline} from './espera-openmeteo.mjs';
 
 const reasons=new Map([
  ['Minutely API request limit exceeded. Please try again in one minute.','minute'],
@@ -56,6 +57,11 @@ export function protect447(meter,routes,{file=jobFile(),write=line=>writeSync(2,
     if(paused)return;
     paused=true;
     const utc=new Date().toISOString();
+    try {
+      saveDeadline(process.env.PDA_429_STATE, deadline(headers));
+      if (process.env.PDA_429_NEW) writeFileSync(process.env.PDA_429_NEW, '429', {mode:0o600});
+    }
+    catch { write('::error::No se pudo guardar la espera compartida de Open-Meteo.\n'); }
     if(file){
       try{writeFileSync(file,'429',{flag:'wx',mode:0o600})}
       catch(e){if(e.code==='EEXIST')return}

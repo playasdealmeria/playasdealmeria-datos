@@ -17,10 +17,14 @@ concurrency:
 
 jobs:
   update-data:
+    # Nunca ejecutar este flujo de publicación desde una rama de pruebas.
+    if: github.ref == 'refs/heads/main'
     name: Generar y guardar datos_playas.json
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
+      PDA_429_STATE: ${{ runner.temp }}/om429/state.json
+      PDA_429_NEW: ${{ runner.temp }}/om429-new
       AEMET_API_KEY: ${{ secrets.AEMET_API_KEY }}
       AEMET_OPENDATA_AREA: esp
       # El balanceador de la Junta fallaba con el ClientHello TLS 1.3 de Node 24.
@@ -57,6 +61,18 @@ jobs:
         if: github.event_name == 'schedule'
         run: node respaldo-v438.mjs
 
+      - name: Restaurar espera compartida de Open-Meteo
+        if: steps.respaldo.outputs.cubierto != 'si'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/om429/state.json
+          key: om429-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: om429-v1-
+
+      - name: Respetar espera de Open-Meteo
+        if: steps.respaldo.outputs.cubierto != 'si'
+        run: node espera-openmeteo.mjs
+
       - name: Validar secret AEMET
         if: steps.respaldo.outputs.cubierto != 'si'
         run: |
@@ -85,6 +101,7 @@ jobs:
         run: node auditar-banderas.mjs
 
       - name: Validar JSON generado
+        id: validacion
         if: steps.respaldo.outputs.cubierto != 'si'
         run: |
           test -f datos_playas.json
@@ -101,7 +118,8 @@ jobs:
           };
           console.log('security:', leaks);
           const aemetOk = !!(json.aemet_alerts && json.aemet_alerts.ok);
-          if (!aemetOk) console.log('::warning::AEMET no disponible en esta ejecución; se publican los avisos cacheados.');
+          require('fs').appendFileSync(process.env.GITHUB_OUTPUT, `aemet_ok=${aemetOk}\n`);
+          if (!aemetOk) console.log('::warning::AEMET no verificable; consultar el estado y los errores de aemet_alerts.');
           if (leaks.jwt || leaks.api_key_value) {
             console.error('Se ha detectado posible contenido sensible en datos_playas.json');
             process.exit(1);
@@ -163,6 +181,41 @@ jobs:
             fi
             git commit -m "Actualizar datos meteorológicos"
             git push origin main
+          fi
+
+      - name: Detectar nueva espera de Open-Meteo
+        id: nueva_espera
+        if: always()
+        run: |
+          if [ -f "$PDA_429_NEW" ] && [ -f "$PDA_429_STATE" ]; then
+            echo "guardar=si" >> "$GITHUB_OUTPUT"
+          else
+            echo "guardar=no" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Guardar espera compartida de Open-Meteo
+        if: always() && steps.nueva_espera.outputs.guardar == 'si'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/om429/state.json
+          key: om429-v1-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Ping independiente AEMET (opcional)
+        if: success() && steps.respaldo.outputs.cubierto != 'si' && steps.validacion.outputs.aemet_ok != ''
+        env:
+          AEMET_HEALTHCHECK_URL: ${{ secrets.AEMET_HEALTHCHECK_URL }}
+          AEMET_OK: ${{ steps.validacion.outputs.aemet_ok }}
+        run: |
+          if [ -z "$AEMET_HEALTHCHECK_URL" ]; then
+            echo "Sin AEMET_HEALTHCHECK_URL; revisar el aviso de validación."
+            exit 0
+          fi
+          target="$AEMET_HEALTHCHECK_URL"
+          if [ "$AEMET_OK" != "true" ]; then target="$target/fail"; fi
+          if curl -q -fsS -m 10 --retry 3 -o /dev/null "$target"; then
+            echo "Señal AEMET enviada."
+          else
+            echo "::warning::No se confirmó la señal AEMET."
           fi
 
       - name: Ping a healthchecks.io (opcional)
